@@ -1,3 +1,4 @@
-mcp
-fastapi
-uvicorn
+# mcp 2.x removed mcp.server.fastmcp, which mcp_server.py (and so api.py) imports.
+mcp>=1.28,<2
+fastapi>=0.115,<1
+uvicorn>=0.31.1,<1

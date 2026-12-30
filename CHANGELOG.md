@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+Several results were wrong and will differ from earlier versions:
+- **Navamsa (D9)**: Earth and Water signs started from the wrong sign, and the Navamsa ascendant was taken from the Sun.
+- **All other vargas** used the Navamsa rule. Each now follows its Parashara rule, and `degree_in_sign` runs 0–30.
+- **Day/night sect**, and so Part of Fortune and all Arabic Parts, was wrong for about half the day.
+- **Planetary returns** could miss by many degrees around retrogrades. They now give the first exact return on or after 1 January of `target_year`.
+- **Upcoming moon phases** were usually empty.
+- **Planetary hours** used the wrong weekday rulers and labelled local solar time as UTC; horary now shares the corrected calculation.
+- **Pluto** was up to 2° off and never retrograde; **Chiron** was up to 30° off; **Black Moon Lilith** moved ten times too slowly.
+- **Fixed stars**: 12 of 23 positions were more than 2° off. Positions now precess to the chart date.
+- Horary "now" was shifted by the caller's timezone.
+- "Today" was fixed when the process started, so long-running servers gave stale transits and dashas.
+- Fresh installs failed to start with `mcp` 2.x; dependencies now have version ranges.
+- With `pyswisseph` installed but no Chiron data file, the engine silently ignored it for every planet.
+
+### Changed
+- An unknown timezone is now an error instead of a guess from longitude.
+- With an unknown birth time, the rising sign and divisional ascendants are `null`, and every system uses local noon.
+- In REST and the MCP chart tool, `time_known` defaults to true when an hour is given.
+- Invalid REST input returns 4xx instead of 500.
+
+### Added
+- `partner` on `/chart`; `question` and `question_time` on `/horary`; `subject` for events; `D9` in varga mode.
+- Start and end times for planetary hours, plus sunset and local date.
+- Test suite checked against Swiss Ephemeris reference data, run in CI.
+
 ## [2.5.0] - 2026-06-07
 
 ### Added

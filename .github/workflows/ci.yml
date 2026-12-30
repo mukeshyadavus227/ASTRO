@@ -65,6 +65,21 @@ jobs:
           kill "$MCP_PID" 2>/dev/null || true
           [ "$ok" = "1" ] || { echo "FAIL: MCP server did not serve /sse"; cat /tmp/mcp.log; exit 1; }
 
+  tests:
+    name: Tests (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
   openapi:
     name: OpenAPI spec validates
     runs-on: ubuntu-latest

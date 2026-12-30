@@ -6,7 +6,7 @@ clients like Claude Desktop, Cursor, Zed, Devin, and Antigravity, as well
 as cloud MCP hosts (Smithery, Cloudflare, Render) over HTTP+SSE.
 
 Requires the `mcp` SDK:
-  pip install mcp
+  pip install 'mcp>=1.28,<2'
 
 Transport selection via env var ASTRO_MCP_TRANSPORT:
   - stdio (default): local Claude Desktop / Cursor
@@ -25,7 +25,7 @@ from typing import Any, Sequence
 try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
-    print("ERROR: The 'mcp' package is required. Install it with: pip install mcp", file=sys.stderr)
+    print("ERROR: The 'mcp' package (1.x) is required. Install it with: pip install 'mcp>=1.28,<2'", file=sys.stderr)
     sys.exit(1)
 
 # Make this script's directory importable for `import astro_engine` so the
@@ -57,12 +57,12 @@ def get_astrology_chart(
     year: int,
     month: int,
     day: int,
-    hour: int = 12,
+    hour: int | None = None,
     minute: int = 0,
     lat: float = 0.0,
     lng: float = 0.0,
     tz: str = "UTC",
-    time_known: bool = False,
+    time_known: bool | None = None,
     systems: list[str] = None,
     gender: str = None,
     mode: str = "natal",
@@ -71,7 +71,12 @@ def get_astrology_chart(
     """
     Calculate an astrological chart (Western, Vedic, BaZi) based on birth data.
     All inputs feed directly into the deterministic ephemeris engine.
+    Omit `hour` if the birth time is unknown; time_known then defaults to false.
     """
+    if time_known is None:
+        time_known = hour is not None
+    if hour is None:
+        hour = 12
     if systems is None:
         systems = ["western", "vedic", "bazi"]
         

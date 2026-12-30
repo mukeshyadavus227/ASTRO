@@ -128,7 +128,7 @@ Other modes — set `"mode"`:
 - `"lunar_return"` + `"target_year":2026` + `"target_month":6` — monthly lunar return chart (the moment the Moon returns to its natal position).
 - `"planetary_return"` + `"planet":"Jupiter"` + `"target_year":2026` — return chart for any planet (Mercury, Venus, Mars, Jupiter, Saturn, etc.).
 - `"navamsa"` — Vedic D9 divisional chart with vargottama detection. Reveals soul-level strengths and relationship potential.
-- `"varga"` + `"varga":"D10"` — any Vedic divisional chart (D2 Hora, D3 Drekkana, D7 Saptamsa, D10 Dasamsa, D12 Dwadashamsa, D16–D60).
+- `"varga"` + `"varga":"D10"` — any Vedic divisional chart (D2 Hora, D3 Drekkana, D7 Saptamsa, D9 Navamsa, D10 Dasamsa, D12 Dwadashamsa, D16–D60).
 - `"panchang"` — complete Vedic panchang: Tithi, Nakshatra, Yoga (27 solar yogas), Karana (11 karanas) with nature classifications.
 - `"moon_phase"` — current lunar phase, illumination %, age, and upcoming 4 phase events (new/full moons, quarters).
 - `"numerology"` — Life Path number, Personal Year, and (with `"full_name"`) Expression and Soul Urge numbers. Master numbers (11/22/33) preserved.
@@ -138,7 +138,7 @@ Other modes — set `"mode"`:
 
 Extra natal options:
 - `"include_numerology": true` + optional `"full_name"` — adds a numerology block to the default natal output.
-- `"house_system": "equal"` — uses equal house system (30° from Ascendant) instead of whole-sign.
+- Equal-house cusps (30° from the Ascendant) are always included as `equal_houses`; planets are placed by whole-sign houses.
 
 Pick the systems that fit the request. Western for psychology/personality; Vedic for
 timing, karma, and life-events (dashas); BaZi for elemental balance, luck cycles, and
@@ -147,8 +147,9 @@ note where they *agree* — convergence across independent systems is your most
 persuasive, honest signal.
 
 The engine returns `_meta.engine_backend` (`builtin` pure-Python, or `swisseph` if
-installed) and a `precision_note`. The builtin path is exact to the sign / house /
-nakshatra / dasha level. If you ever need arcsecond precision or Placidus houses,
+installed) and a `precision_note`. The builtin path is within 5 arcmin
+for the Sun to Pluto and 0.25° for Chiron (1950–2050); say so if a body sits that close to a
+sign or nakshatra boundary. If you ever need arcsecond precision or Placidus houses,
 tell the user `pip install pyswisseph` upgrades the engine automatically — no code
 change needed.
 

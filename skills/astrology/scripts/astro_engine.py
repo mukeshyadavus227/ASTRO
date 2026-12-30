@@ -12,10 +12,9 @@ DESIGN PRINCIPLE — separate the math from the meaning.
 PRECISION / DEPENDENCIES.
   Primary path is ZERO-DEPENDENCY pure Python (stdlib only): a compact
   geocentric ephemeris (Paul Schlyter's algorithms + standard perturbation
-  terms) accurate to ~1-2 arcminutes for the Sun, Moon and classical planets,
-  ~tens of arcsec→arcmin for outers, well within the tolerance needed for
-  sign / house / nakshatra / dasha determination (the coarsest bucket is the
-  13°20' nakshatra; signs are 30°).
+  terms). Worst error against Swiss Ephemeris over 1950-2050: under 5 arcmin
+  for the Sun, Moon, planets and mean node, 0.25° for Chiron. That is enough
+  for signs, houses and nakshatras except within that distance of a boundary.
 
   If `swisseph` (pyswisseph) is importable it is used instead for
   arcsecond-grade precision and true nodes. The engine auto-detects; output
@@ -117,7 +116,9 @@ try:
 except Exception:
     _HAS_TZDB = False
 
-TODAY = datetime.now(timezone.utc).replace(tzinfo=None)
+def _now():
+    """Current naive UTC time. Read per call: a server process outlives the day it started."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  SECTION A — WESTERN INTERPRETIVE DATA
@@ -598,21 +599,22 @@ def _node_lon(d):
     return norm360(125.1228 - 0.0529538083*d)
 
 def _chiron_geo_lon(d, sun):
-    """Chiron geocentric longitude via Keplerian orbit. ~3° accuracy, sign-level reliable.
-    Elements calibrated to JPL J2000 position (~267° Sagittarius). Perihelion ~mid-1994."""
-    N = 208.70               # longitude of ascending node (degrees)
-    i = 6.93                 # inclination
-    w = 339.62               # argument of perihelion
-    a = 13.648               # semi-major axis AU
-    e = 0.3786               # eccentricity
-    M = norm360(39.2 + 0.01955178*d)   # mean anomaly; 39.2° at J2000
+    """Chiron geocentric longitude from a Keplerian orbit with slowly drifting elements.
+    Fitted to Swiss Ephemeris over 1950-2050 (within 0.25°). Chiron's orbit is perturbed
+    by Saturn and Uranus, so accuracy degrades outside that range."""
+    T = d / 36525.0
+    N = 209.771649 - 18.1400725*T        # longitude of ascending node
+    i = 7.18247879                       # inclination
+    w = 339.055742 + 19.6898335*T        # argument of perihelion
+    a = 13.6630162                       # semi-major axis AU
+    e = 0.380609622 + 0.000954791963*T   # eccentricity
+    M = norm360(27.662674 + 0.0195294453*d)
     xh, yh, zh, r, v = _orbit_xyz(N, i, w, a, e, M)
-    xg = xh + sun["xs"]
-    yg = yh + sun["ys"]
-    return norm360(_atan2(yg, xg))
+    return norm360(_atan2(yh + sun["ys"], xh + sun["xs"]))
 
-def _pluto_geo_lon(d):
-    """Schlyter's approximation, valid roughly 1800–2050."""
+def _pluto_geo_lon(d, sun):
+    """Schlyter's approximation, valid roughly 1800–2050. The series gives heliocentric
+    longitude, latitude and distance, which are then shifted to the Earth."""
     S = 50.03 + 0.033459652*d
     P = 238.95 + 0.003968789*d
     lon = (238.9508 + 0.00400703*d
@@ -623,9 +625,26 @@ def _pluto_geo_lon(d):
         + 0.128*_sin(5*P) - 0.034*_cos(5*P)
         - 0.038*_sin(6*P) + 0.031*_cos(6*P)
         + 0.020*_sin(S-P) - 0.010*_cos(S-P))
-    return norm360(lon)
+    lat = (-3.9082
+        - 5.453*_sin(P) - 14.975*_cos(P)
+        + 3.527*_sin(2*P) + 1.673*_cos(2*P)
+        - 1.051*_sin(3*P) + 0.328*_cos(3*P)
+        + 0.179*_sin(4*P) - 0.292*_cos(4*P)
+        + 0.019*_sin(5*P) + 0.100*_cos(5*P)
+        - 0.031*_sin(6*P) - 0.026*_cos(6*P)
+        + 0.011*_cos(S-P))
+    r = (40.72
+        + 6.68*_sin(P) + 6.90*_cos(P)
+        - 1.18*_sin(2*P) - 0.03*_cos(2*P)
+        + 0.15*_sin(3*P) - 0.14*_cos(3*P))
+    return norm360(_atan2(r*_sin(lon)*_cos(lat) + sun["ys"],
+                          r*_cos(lon)*_cos(lat) + sun["xs"]))
 
 # Tropical geocentric longitudes for all bodies at JD ──────────────────────────
+# Worst errors measured against Swiss Ephemeris over 1950-2050 (tests/test_engine.py).
+PRECISION_BUILTIN = ("builtin: Sun-Pluto and nodes within 5 arcmin, Chiron within 0.25° (1950-2050). "
+                     "A body that close to a sign, nakshatra or varga boundary may fall on the other side.")
+
 PLANET_ORDER = ["Sun","Moon","Mercury","Venus","Mars","Jupiter","Saturn",
                 "Uranus","Neptune","Pluto","North Node","South Node","Chiron"]
 
@@ -636,7 +655,7 @@ def tropical_longitudes(jd):
     out = {"Sun":sun["lon"], "Moon":_moon_geo_lon(d,sun)}
     for p in ["Mercury","Venus","Mars","Jupiter","Saturn","Uranus","Neptune"]:
         out[p] = _planet_geo_lon(p, d, sun)
-    out["Pluto"] = _pluto_geo_lon(d)
+    out["Pluto"] = _pluto_geo_lon(d, sun)
     node = _node_lon(d)
     out["North Node"] = node
     out["South Node"] = norm360(node+180)
@@ -653,7 +672,17 @@ def longitudes_swe(jd):
     out = {}
     speed = {}
     for name, pid in ids.items():
-        res = swe.calc_ut(jd, pid, swe.FLG_SWIEPH | swe.FLG_SPEED)[0]
+        try:
+            res = swe.calc_ut(jd, pid, swe.FLG_SWIEPH | swe.FLG_SPEED)[0]
+        except Exception:
+            if name != "Chiron":
+                raise
+            # Chiron needs a data file pyswisseph does not ship; without this one
+            # missing file would discard the precise positions of every other body.
+            lon = tropical_longitudes(jd)["Chiron"]
+            out[name] = lon
+            speed[name] = norm180(tropical_longitudes(jd + 1.0)["Chiron"] - lon)
+            continue
         out[name] = res[0] % 360.0
         speed[name] = res[3]
     out["South Node"] = (out["North Node"]+180) % 360.0
@@ -716,6 +745,57 @@ def whole_sign_house(planet_lon, asc_lon):
     p_sign = int(norm360(planet_lon)//30)
     return ((p_sign - asc_sign) % 12) + 1
 
+def is_day_birth(sun_lon, asc_lon):
+    """True when the Sun is above the horizon, i.e. in the half of the zodiac that
+    rose before the Ascendant (houses 12 back to 7)."""
+    return norm360(asc_lon - sun_lon) < 180
+
+def jd_to_datetime(jd):
+    return datetime(2000, 1, 1) + timedelta(days=jd - 2451544.5)
+
+# ── Searching for the moment a longitude is reached ──────────────────────────
+def _bisect(f, lo, hi):
+    f_lo = f(lo)
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        f_mid = f(mid)
+        if (f_mid < 0) == (f_lo < 0):
+            lo, f_lo = mid, f_mid
+        else:
+            hi = mid
+    return hi
+
+def _extremum(f, lo, hi, sign):
+    """Time in [lo, hi] where sign*f is smallest."""
+    for _ in range(40):
+        a = lo + (hi - lo)/3; b = hi - (hi - lo)/3
+        if sign*f(a) < sign*f(b): hi = b
+        else: lo = a
+    return (lo + hi) / 2
+
+def first_crossing(f, start, end, step):
+    """First time in [start, end] when the signed angle f(t) (from norm180) reaches 0,
+    or None. Handles motion in either direction, and near a station a planet may cross
+    and return within one step, so shallow turning points are searched too."""
+    t0, f0 = start, f(start)
+    if f0 == 0:
+        return start
+    prev = None
+    while t0 < end:
+        t1 = t0 + step; f1 = f(t1)
+        # |f| < 90 rejects the sign flip at the opposite point (±180°).
+        if (f0 < 0) != (f1 < 0) and abs(f0) < 90 and abs(f1) < 90:
+            hit = _bisect(f, t0, t1)
+            return hit if hit <= end else None
+        if prev and abs(f0) < 1 and abs(f0) <= abs(prev[1]) and abs(f0) <= abs(f1):
+            sign = -1 if f0 < 0 else 1
+            turn = _extremum(f, prev[0], t1, sign)
+            if (f(turn) < 0) != (f0 < 0):
+                return _bisect(f, prev[0], turn)
+        prev = (t0, f0)
+        t0, f0 = t1, f1
+    return None
+
 # ═════════════════════════════════════════════════════════════════════════════
 #  SECTION E — TIME / INPUT NORMALISATION
 # ═════════════════════════════════════════════════════════════════════════════
@@ -738,14 +818,30 @@ def to_utc(data):
             info["tz_used"] = tz
             info["utc_offset_applied"] = local.utcoffset().total_seconds()/3600
             return utc, info
-        except Exception:
-            pass
+        except (KeyError, ValueError, OSError) as exc:
+            # A typo must not silently become a longitude guess: it shifts the whole chart.
+            if off is None:
+                raise ValueError(
+                    f"Unknown timezone {tz!r}. Use an IANA name such as 'America/New_York', "
+                    f"or pass utc_offset in hours. (If valid names fail, install tzdata.)") from exc
+            info["tz_note"] = f"unknown timezone {tz!r} — used the supplied utc_offset"
     if off is None:
         off = round(data.get("lng",0.0)/15.0)
         info["tz_note"] = f"no timezone given — estimated UTC offset {off:+d}h from longitude (may be off; ask user for tz)"
     utc = naive_local - timedelta(hours=off)
     info["utc_offset_applied"] = off
     return utc, info
+
+def _utc_offset_at(utc, data, lng):
+    """UTC offset in hours in force at a UTC moment for the caller's tz/utc_offset."""
+    if data.get("tz") and _HAS_TZDB:
+        try:
+            aware = utc.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(data["tz"]))
+            return aware.utcoffset().total_seconds()/3600
+        except (KeyError, ValueError, OSError):
+            pass   # to_utc() has already rejected or explained a bad name
+    off = data.get("utc_offset")
+    return off if off is not None else lng/15.0
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  SECTION F — CHART BUILDERS
@@ -835,7 +931,8 @@ def western_chart(jd, lat, lng, time_known=True):
         houses[hnum]={"sign":s,"ruler":SIGN_DATA[s]["ruler"],"meaning":HOUSE_MEANINGS[hnum]}
     return {
         "system":"Western Tropical (whole-sign houses)",
-        "big_three":{"sun":planets["Sun"]["sign"],"moon":planets["Moon"]["sign"],"rising":asc_sign},
+        "big_three":{"sun":planets["Sun"]["sign"],"moon":planets["Moon"]["sign"],
+                     "rising":asc_sign if time_known else None},
         "ascendant":{"sign":asc_sign,"deg_in_sign":asc_deg,"abs_lon":round(asc_lon,3)},
         "midheaven":{"sign":mc_sign,"deg_in_sign":mc_deg,"abs_lon":round(mc_lon,3)},
         "descendant":{"sign":SIGNS[(asc_idx+6)%12],"deg_in_sign":round(asc_deg,2),
@@ -871,7 +968,8 @@ def vedic_chart(jd, lat, lng, birth_dt, time_known=True):
     atmakaraka = max(atma_candidates, key=atma_candidates.get) if atma_candidates else None
     # Sade Sati: Saturn transiting Moon sign ±1 (7.5-yr period)
     moon_sign_idx = SIGNS.index(sign_of(moon_lon)[0])
-    current_sat_lon = norm360(body_longitudes(julian_day(TODAY))[0]["Saturn"] - ayanamsha_lahiri(julian_day(TODAY)))
+    now_jd = julian_day(_now())
+    current_sat_lon = norm360(body_longitudes(now_jd)[0]["Saturn"] - ayanamsha_lahiri(now_jd))
     sat_sign_idx = SIGNS.index(sign_of(current_sat_lon)[0])
     sade_sati_phase = None
     delta = (sat_sign_idx - moon_sign_idx) % 12
@@ -912,6 +1010,7 @@ def vimshottari(moon_lon, birth_dt):
     frac_elapsed=(moon_lon % NAK_ARC)/NAK_ARC
     start_idx=DASHA_SEQ.index(lord)
     timeline=[]
+    now=_now()
     cur=birth_dt - timedelta(days=DASHA_YEARS[lord]*frac_elapsed*365.25)
     for k in range(10):
         L=DASHA_SEQ[(start_idx+k)%9]
@@ -919,7 +1018,7 @@ def vimshottari(moon_lon, birth_dt):
         end=cur+timedelta(days=yrs*365.25)
         timeline.append({"lord":L,"start":cur.strftime("%Y-%m-%d"),
                          "end":end.strftime("%Y-%m-%d"),"years":yrs,
-                         "is_current": cur<=TODAY<=end})
+                         "is_current": cur<=now<=end})
         cur=end
     current=next((d for d in timeline if d["is_current"]), None)
     bhukti=[]
@@ -937,13 +1036,13 @@ def _antardasha(maha_lord, maha_start):
     """Sub-periods within a maha-dasha."""
     start_idx=DASHA_SEQ.index(maha_lord)
     maha_years=DASHA_YEARS[maha_lord]
-    out=[]; cur=maha_start
+    out=[]; cur=maha_start; now=_now()
     for k in range(9):
         L=DASHA_SEQ[(start_idx+k)%9]
         sub_years=maha_years*DASHA_YEARS[L]/DASHA_TOTAL
         end=cur+timedelta(days=sub_years*365.25)
         out.append({"lord":L,"start":cur.strftime("%Y-%m-%d"),"end":end.strftime("%Y-%m-%d"),
-                    "is_current":cur<=TODAY<=end})
+                    "is_current":cur<=now<=end})
         cur=end
     return out
 
@@ -1068,7 +1167,8 @@ def bazi_chart(jd, birth_dt_local, gender="unknown", lat=0.0):
                      "direction":"forward" if forward else "reverse",
                      "is_current": a0 <= _age(birth_dt_local) <= a0+9})
     year_animal=BRANCHES[yb]["animal"]
-    cur_year_branch=(TODAY.year-4)%12
+    cur_year=_now().year
+    cur_year_branch=(cur_year-4)%12
     cur_animal=BRANCHES[cur_year_branch]["animal"]
     compat=ZODIAC_COMPAT.get(year_animal,{})
     tai_sui=_tai_sui(year_animal, cur_animal)
@@ -1090,11 +1190,11 @@ def bazi_chart(jd, birth_dt_local, gender="unknown", lat=0.0):
         "luck_pillars":luck,
         "year_animal":year_animal,
         "zodiac_compatibility":compat,
-        "current_year":{"year":TODAY.year,"animal":cur_animal,"tai_sui":tai_sui},
+        "current_year":{"year":cur_year,"animal":cur_animal,"tai_sui":tai_sui},
     }
 
 def _age(birth_dt):
-    return (TODAY - birth_dt).days/365.25
+    return (_now() - birth_dt).days/365.25
 
 def _tai_sui(natal_animal, year_animal):
     order=[b["animal"] for b in BRANCHES]
@@ -1388,91 +1488,45 @@ def detect_aspect_patterns(lons, ayan=0.0):
 #  SECTION H2 — SOLAR & LUNAR RETURNS
 # ═════════════════════════════════════════════════════════════════════════════
 
-def solar_return(natal_jd, target_year, lat, lng):
+def solar_return(natal_jd, target_year, lat, lng, natal_year=None):
     """Find the exact moment in target_year when the transiting Sun returns
     to its natal ecliptic longitude, then cast a chart for that moment.
-    This is the foundational technique for annual forecasting in Western astrology."""
-    natal_lons, _, backend = body_longitudes(natal_jd)
-    natal_sun_lon = natal_lons["Sun"]
-
-    approx_jan = julian_day(datetime(target_year, 1, 1, 0, 0))
-    low = approx_jan - 2
-    high = approx_jan + 367
-
-    for _ in range(60):
-        mid = (low + high) / 2
-        t_lons = tropical_longitudes(mid)
-        if _HAS_SWE:
-            try:
-                t_lons_s, _, _ = body_longitudes(mid)
-                t_lons = t_lons_s
-            except Exception:
-                pass
-        t_sun = t_lons["Sun"]
-        diff = norm180(t_sun - natal_sun_lon)
-        if abs(diff) < 0.001:
-            break
-        if diff > 0:
-            high = mid
-        else:
-            low = mid
-
-    sr_jd = (low + high) / 2
-    sr_dt_utc = datetime(2000, 1, 1) + timedelta(days=sr_jd - 2451544.5)
-
+    This is the foundational technique for annual forecasting in Western astrology.
+    natal_year is the local birth year; pass it for births close to New Year."""
+    natal_sun_lon = body_longitudes(natal_jd)[0]["Sun"]
+    if natal_year is None:
+        natal_year = jd_to_datetime(natal_jd).year
+    birthday = natal_jd + (target_year - natal_year) * 365.2422
+    sr_jd = first_crossing(lambda t: norm180(body_longitudes(t)[0]["Sun"] - natal_sun_lon),
+                           birthday - 4, birthday + 4, 1.0)
     sr_chart = western_chart(sr_jd, lat, lng, True)
-    sr_lons, sr_speed, _ = body_longitudes(sr_jd)
 
     return {
         "system": "Solar Return (Western Tropical)",
         "target_year": target_year,
-        "return_moment_utc": sr_dt_utc.strftime("%Y-%m-%d %H:%M"),
+        "return_moment_utc": jd_to_datetime(sr_jd).strftime("%Y-%m-%d %H:%M"),
         "julian_day": round(sr_jd, 5),
         "natal_sun_lon": round(natal_sun_lon, 3),
-        "return_sun_lon": round(sr_lons["Sun"], 3),
+        "return_sun_lon": round(body_longitudes(sr_jd)[0]["Sun"], 3),
         "precision": "arcsecond" if _HAS_SWE else "~1 arcmin",
         "chart": sr_chart,
         "note": "Solar Return chart: cast for the moment the Sun returns to its exact natal longitude. Read for annual themes — house placement of the SR Sun shows the year's focus area."
     }
 
 def lunar_return(natal_jd, target_year, target_month, lat, lng):
-    """Find the moment in the target month when the transiting Moon returns
+    """Find the first moment in the target month (UTC) when the transiting Moon returns
     to its natal ecliptic longitude. Monthly forecasting technique."""
-    natal_lons, _, backend = body_longitudes(natal_jd)
-    natal_moon_lon = natal_lons["Moon"]
-
-    approx_start = julian_day(datetime(target_year, target_month, 1, 0, 0))
-    low = approx_start - 2
-    high = approx_start + 32
-
-    for _ in range(80):
-        mid = (low + high) / 2
-        t_lons = tropical_longitudes(mid)
-        if _HAS_SWE:
-            try:
-                t_lons_s, _, _ = body_longitudes(mid)
-                t_lons = t_lons_s
-            except Exception:
-                pass
-        t_moon = t_lons["Moon"]
-        diff = norm180(t_moon - natal_moon_lon)
-        if abs(diff) < 0.005:
-            break
-        if diff > 0:
-            high = mid
-        else:
-            low = mid
-
-    lr_jd = (low + high) / 2
-    lr_dt_utc = datetime(2000, 1, 1) + timedelta(days=lr_jd - 2451544.5)
-
+    natal_moon_lon = body_longitudes(natal_jd)[0]["Moon"]
+    start = julian_day(datetime(target_year, target_month, 1))
+    lr_jd = first_crossing(lambda t: norm180(body_longitudes(t)[0]["Moon"] - natal_moon_lon),
+                           start, start + 30, 1.0)
     lr_chart = western_chart(lr_jd, lat, lng, True)
 
     return {
         "system": "Lunar Return (Western Tropical)",
         "target_year": target_year,
         "target_month": target_month,
-        "return_moment_utc": lr_dt_utc.strftime("%Y-%m-%d %H:%M"),
+        "return_moment_utc": jd_to_datetime(lr_jd).strftime("%Y-%m-%d %H:%M"),
         "natal_moon_lon": round(natal_moon_lon, 3),
         "chart": lr_chart,
         "note": "Lunar Return chart: cast for the moment the Moon returns to its natal position (~every 27.3 days). Read for monthly emotional themes and domestic focus."
@@ -1641,41 +1695,64 @@ def moon_phase(jd):
 
 def upcoming_moon_phases(jd, count=4):
     """Find the next N major lunar phase transitions (New Moon, First Quarter, Full Moon, Last Quarter)."""
-    phases_target = [0.0, 90.0, 180.0, 270.0]
-    phase_names = {0.0: "New Moon", 90.0: "First Quarter", 180.0: "Full Moon", 270.0: "Last Quarter"}
+    names = ["New Moon", "First Quarter", "Full Moon", "Last Quarter"]
+    def elongation(t):
+        lons, _, _ = body_longitudes(t)
+        return norm360(lons["Moon"] - lons["Sun"])
     results = []
-    current_jd = jd
-
-    for _ in range(count * 3):
-        if len(results) >= count:
-            break
-        lons = tropical_longitudes(current_jd)
-        if _HAS_SWE:
-            try:
-                lons, _, _ = body_longitudes(current_jd)
-            except Exception:
-                pass
-        elong = norm360(lons["Moon"] - lons["Sun"])
-
-        for target in phases_target:
-            diff = norm360(target - elong)
-            if diff < 0.5 or diff > 359.5:
-                dt_utc = datetime(2000, 1, 1) + timedelta(days=current_jd - 2451544.5)
-                name = phase_names[target]
-                already = any(r["phase"] == name for r in results)
-                if not already:
-                    results.append({"phase": name, "date_utc": dt_utc.strftime("%Y-%m-%d %H:%M"),
-                                    "julian_day": round(current_jd, 4)})
-                    break
-
-        current_jd += 7.0
-
-    results.sort(key=lambda x: x["julian_day"])
-    return results[:count]
+    t = jd
+    quarter = int(elongation(t) // 90)
+    for _ in range(count):
+        quarter = (quarter + 1) % 4
+        # Quarters are 6.5-8.3 days apart, so the next one is always inside 10 days.
+        t = first_crossing(lambda x: norm180(elongation(x) - quarter * 90), t, t + 10, 1.0)
+        results.append({"phase": names[quarter],
+                        "date_utc": jd_to_datetime(t).strftime("%Y-%m-%d %H:%M"),
+                        "julian_day": round(t, 4)})
+    return results
 
 # ═════════════════════════════════════════════════════════════════════════════
 #  SECTION H5 — NAVAMSA (D9) DIVISIONAL CHART
 # ═════════════════════════════════════════════════════════════════════════════
+
+# Parashara's rules. (parts, first sign for the k-th sign of the zodiac, signs per part)
+_VARGA_RULES = {
+    "D3":  (3,  lambda k: k, 4),
+    "D4":  (4,  lambda k: k, 3),
+    "D7":  (7,  lambda k: k + (6 if k % 2 else 0), 1),
+    "D9":  (9,  lambda k: k + (0, 8, 4)[k % 3], 1),
+    "D10": (10, lambda k: k + (8 if k % 2 else 0), 1),
+    "D12": (12, lambda k: k, 1),
+    "D16": (16, lambda k: (0, 4, 8)[k % 3], 1),
+    "D20": (20, lambda k: (0, 8, 4)[k % 3], 1),
+    "D24": (24, lambda k: 3 if k % 2 else 4, 1),
+    "D40": (40, lambda k: 6 if k % 2 else 0, 1),
+    "D45": (45, lambda k: (0, 4, 8)[k % 3], 1),
+    "D60": (60, lambda k: k, 1),
+}
+# Trimsamsa has unequal parts: (end degree, sign index) for odd, then even, signs.
+_TRIMSAMSA = (((5, 0), (10, 10), (18, 8), (25, 2), (30, 6)),
+              ((5, 1), (12, 5), (20, 11), (25, 9), (30, 7)))
+
+VARGAS = sorted([*_VARGA_RULES, "D2", "D30"], key=lambda v: int(v[1:]))
+
+def varga_position(sid_lon, varga):
+    """(sign index, degree 0-30 within it) of a sidereal longitude in a divisional chart."""
+    lon = norm360(sid_lon)
+    k = int(lon // 30); deg = lon % 30        # k is even for the odd signs (Aries = 0)
+    if varga == "D30":
+        lo = 0
+        for hi, sign in _TRIMSAMSA[k % 2]:
+            if deg < hi:
+                return sign, (deg - lo) / (hi - lo) * 30
+            lo = hi
+    if varga == "D2":                          # Sun's hora is Leo, Moon's is Cancer
+        part = int(deg // 15)
+        return (4 if part == k % 2 else 3), (deg % 15) * 2
+    parts, first, stride = _VARGA_RULES[varga]
+    x = deg * parts / 30
+    part = min(int(x), parts - 1)
+    return (first(k) + part * stride) % 12, (x - part) * 30
 
 def navamsa_chart(jd, lat, lng, time_known=True):
     """Calculate the Navamsa (D9) — the most important Vedic divisional chart.
@@ -1684,27 +1761,13 @@ def navamsa_chart(jd, lat, lng, time_known=True):
     marriage, and dharma. Essential for assessing planetary strength (vargottama)."""
     lons, speed, backend = body_longitudes(jd)
     ayan = ayanamsha_lahiri(jd)
-    asc_lon, mc_lon = ascendant_mc(jd, lat, lng, ayan) if time_known else (norm360(lons["Sun"]-ayan), 0)
+    asc_lon = ascendant_mc(jd, lat, lng, ayan)[0] if time_known else None
 
-    navamsa_lons = {}
     names = ["Sun","Moon","Mercury","Venus","Mars","Jupiter","Saturn","North Node","South Node"]
+    navamsa_lons = {}
     for nm in names:
-        sid_lon = norm360(lons[nm] - ayan)
-        sign_idx = int(sid_lon // 30)
-        deg_in_sign = sid_lon % 30
-        pada = int(deg_in_sign // (30.0/9.0))  # 0-8
-        sign_element = SIGN_DATA[SIGNS[sign_idx]]["element"]
-
-        element_navamsa_start = {
-            "Fire": 0,    # Aries (0°) starts fire navamsas
-            "Earth": 3,   # Capricorn starts earth navamsas
-            "Air": 6,     # Libra starts air navamsas
-            "Water": 9,   # Cancer starts water navamsas
-        }
-        navamsa_sign_idx = (element_navamsa_start.get(sign_element, 0) + pada) % 12
-        navamsa_deg = (deg_in_sign % (30.0/9.0)) * 9.0
-        navamsa_lon = navamsa_sign_idx * 30 + navamsa_deg
-        navamsa_lons[nm] = navamsa_lon
+        sign_idx, deg = varga_position(lons[nm] - ayan, "D9")
+        navamsa_lons[nm] = sign_idx * 30 + deg
 
     v_name = {"North Node": "Rahu", "South Node": "Ketu"}
     planets = {}
@@ -1721,13 +1784,16 @@ def navamsa_chart(jd, lat, lng, time_known=True):
             "vargottama_note": f"{vnm} is vargottama (same sign in D1 and D9) — its strength is amplified." if is_vargottama else ""
         }
 
-    asc_sign, _, asc_deg = sign_of(asc_lon)
-    d9_asc_sign, _, d9_asc_deg = sign_of(navamsa_lons.get("Sun", asc_lon))
+    if time_known:
+        lagna = {"sign": SIGNS[varga_position(asc_lon, "D9")[0]],
+                 "note": "Navamsa Ascendant sign, from the D1 Ascendant degree"}
+    else:
+        lagna = {"sign": None, "note": "Needs a known birth time"}
 
     return {
         "system": "Navamsa (D9) — Vedic Divisional Chart",
         "note": "The Navamsa is the 'soul chart' — it reveals the inner strength of each planet and the dharmic path. Vargottama planets (same sign in D1 and D9) are powerfully strengthened.",
-        "navamsa_lagna": {"sign": d9_asc_sign, "note": "Navamsa Ascendant sign (approximate from D1 Ascendant)"},
+        "navamsa_lagna": lagna,
         "planets": planets,
         "vargottama_count": sum(1 for p in planets.values() if p["vargottama"]),
     }
@@ -2000,9 +2066,9 @@ def midpoint_lon(a, b):
 def black_moon_lilith(jd):
     """Mean Black Moon Lilith — the empty focus of the Moon's orbit.
     Represents the shadow self, repressed desires, and primal wildness.
-    Approximation using lunar apogee cycle (~8.85 year period)."""
+    Mean lunar apogee (Meeus): mean perigee + 180°, one circuit in ~8.85 years."""
     T = (jd - 2451545.0) / 36525.0
-    lilith_lon = norm360(119.0524 + 406.6057 * T + 0.0107 * T * T)
+    lilith_lon = norm360(263.3532 + 4069.0137 * T - 0.0103 * T * T)
     sign, idx, deg = sign_of(lilith_lon)
     return {"longitude": round(lilith_lon, 3), "sign": sign,
             "degree_in_sign": round(deg, 2),
@@ -2027,41 +2093,33 @@ def secondary_progressions(natal_jd, target_age, lat, lng):
 # ═════════════════════════════════════════════════════════════════════════════
 
 def planetary_return(natal_jd, planet, target_year, lat, lng):
-    """Generic planetary return: find when transiting planet returns to natal position.
-    Works for any planet. Solar/lunar returns are special cases."""
+    """First moment on or after 1 January of target_year (UTC) when a planet reaches its
+    natal longitude. Retrograde motion can bring it back up to three times; this is the
+    first. Slow planets may return years after target_year."""
     natal_lons, _, backend = body_longitudes(natal_jd)
     if planet not in natal_lons:
         return {"error": f"Planet '{planet}' not available"}
     natal_lon = natal_lons[planet]
-    approx_jan = julian_day(datetime(target_year, 1, 1, 0, 0))
     periods = {"Sun": 1.0, "Moon": 0.0748, "Mercury": 0.2408,
                "Venus": 0.6152, "Mars": 1.881, "Jupiter": 11.86,
-               "Saturn": 29.46, "Uranus": 84.01, "Neptune": 164.8, "Pluto": 248.0}
-    window = periods.get(planet, 1.0) * 367
-    low = approx_jan - 2
-    high = approx_jan + window + 2
-    for _ in range(80):
-        mid = (low + high) / 2
-        t_lons = tropical_longitudes(mid)
-        t_lon = t_lons.get(planet)
-        if t_lon is None:
-            break
-        diff = norm180(t_lon - natal_lon)
-        if abs(diff) < 0.001:
-            break
-        if diff > 0:
-            high = mid
-        else:
-            low = mid
-    ret_jd = (low + high) / 2
-    ret_utc = datetime(2000, 1, 1) + timedelta(days=ret_jd - 2451544.5)
+               "Saturn": 29.46, "Uranus": 84.01, "Neptune": 164.8, "Pluto": 248.0,
+               "North Node": 18.6, "South Node": 18.6, "Chiron": 50.5}
+    period = periods[planet]
+    start = julian_day(datetime(target_year, 1, 1))
+    # Seen from Earth, a full circuit can outlast the orbital period by over a year.
+    end = start + (period * 1.05 + 2) * 366
+    step = 1.0 if period < 5 else 5.0
+    ret_jd = first_crossing(lambda t: norm180(body_longitudes(t)[0][planet] - natal_lon),
+                            start, end, step)
+    if ret_jd is None:
+        return {"error": f"No {planet} return found from {target_year}"}
     ret_chart = western_chart(ret_jd, lat, lng, True)
     return {
         "system": f"Planetary Return ({planet})",
         "planet": planet, "target_year": target_year,
-        "return_moment_utc": ret_utc.strftime("%Y-%m-%d %H:%M"),
+        "return_moment_utc": jd_to_datetime(ret_jd).strftime("%Y-%m-%d %H:%M"),
         "natal_longitude": round(natal_lon, 3),
-        "orbital_period_years": periods.get(planet, "?"),
+        "orbital_period_years": period,
         "chart": ret_chart,
         "note": f"{planet} return: the moment {planet} returns to its natal position, beginning a new {planet} cycle."}
 
@@ -2118,37 +2176,39 @@ def compute_arabic_parts(lons, asc_lon, is_day_chart=True):
 #  SECTION H14 — FIXED STARS (23 brightest with magnitude)
 # ═════════════════════════════════════════════════════════════════════════════
 
+# Tropical ecliptic longitudes at J2000; precessed to the chart date when used.
 FIXED_STARS = {
-    "Regulus":     {"lon": 150.0,  "mag": 1.4, "nature": "Mars/Jupiter", "meaning": "Royalty, success, then downfall if revenge-seeking"},
-    "Spica":       {"lon": 204.0,  "mag": 1.0, "nature": "Venus/Mars", "meaning": "Gifts, talent, wealth, potential for brilliance"},
-    "Sirius":      {"lon": 104.0,  "mag": -1.5,"nature": "Jupiter/Mars", "meaning": "Fame, honor, wealth, loyalty, devotion to duty"},
-    "Canopus":     {"lon": 55.0,   "mag": -0.7,"nature": "Saturn/Jupiter", "meaning": "Travel, voyages, positions of authority"},
-    "Arcturus":    {"lon": 197.0,  "mag": -0.05,"nature": "Jupiter/Venus", "meaning": "Prosperity through travel, honors, self-determination"},
-    "Vega":        {"lon": 285.0,  "mag": 0.03,"nature": "Venus/Mercury", "meaning": "Artistic talent, charisma, idealism"},
-    "Capella":     {"lon": 80.0,   "mag": 0.08,"nature": "Mars/Mercury", "meaning": "Honor, wealth, public position, independence"},
-    "Rigel":       {"lon": 283.0,  "mag": 0.13,"nature": "Jupiter/Saturn", "meaning": "Benevolence, honor, lasting fame through inventive mind"},
-    "Procyon":     {"lon": 116.0,  "mag": 0.34,"nature": "Mercury/Mars", "meaning": "Quick rise followed by potential sudden fall"},
-    "Betelgeuse":  {"lon": 89.0,   "mag": 0.5, "nature": "Mars/Mercury", "meaning": "Military honor, ambition, but potential for rashness"},
-    "Altair":      {"lon": 303.0,  "mag": 0.77,"nature": "Mars/Jupiter", "meaning": "Boldness, ambition, courage, sudden fortune"},
-    "Aldebaran":   {"lon": 70.0,   "mag": 0.85,"nature": "Mars", "meaning": "Honor, integrity, public prominence, but potential for failure"},
-    "Antares":     {"lon": 250.0,  "mag": 1.1, "nature": "Mars/Jupiter", "meaning": "Obsessive focus, extremes, military honor or downfall"},
-    "Pollux":      {"lon": 116.5,  "mag": 1.1, "nature": "Mars", "meaning": "Shrewdness, courage, boxing/martial skill, but cunning"},
-    "Fomalhaut":   {"lon": 354.0,  "mag": 1.2, "nature": "Venus/Mercury", "meaning": "Spiritual gifts, fame, idealism, but vulnerability to deceit"},
-    "Deneb":       {"lon": 325.0,  "mag": 1.25,"nature": "Venus/Mercury", "meaning": "Intelligence, artistic talent, changeable fortune"},
-    "Algol":       {"lon": 46.0,   "mag": 2.1, "nature": "Saturn/Jupiter", "meaning": "Intense passion, confronting the shadow, potential for violence or transformation"},
-    "Achernar":    {"lon": 15.0,   "mag": 0.5, "nature": "Jupiter", "meaning": "Success in public office, religious authority"},
-    "Alcyone":     {"lon": 60.0,   "mag": 3.0, "nature": "Moon/Mars", "meaning": "Emotional depth, vision, but potential for blindness or obsession"},
-    "Alphecca":    {"lon": 232.0,  "mag": 2.2, "nature": "Venus/Mercury", "meaning": "Artistic talent, honor, fame, but shame if dishonorable"},
-    "Algorab":     {"lon": 186.0,  "mag": 3.1, "nature": "Saturn/Mars", "meaning": "Destruction, cunning, deceit, but also forensic intelligence"},
-    "Deneb Algedi":{"lon": 336.0,  "mag": 2.9, "nature": "Saturn/Jupiter", "meaning": "Legal authority, business acumen, but potential for hardship"},
-    "Alkaid":      {"lon": 200.0,  "mag": 1.9, "nature": "Mars/Moon", "meaning": "Mourning, loss, but also intellectual achievement through sorrow"},
+    "Regulus":     {"lon": 149.83,  "mag": 1.4, "nature": "Mars/Jupiter", "meaning": "Royalty, success, then downfall if revenge-seeking"},
+    "Spica":       {"lon": 203.84,  "mag": 1.0, "nature": "Venus/Mars", "meaning": "Gifts, talent, wealth, potential for brilliance"},
+    "Sirius":      {"lon": 104.08,  "mag": -1.5,"nature": "Jupiter/Mars", "meaning": "Fame, honor, wealth, loyalty, devotion to duty"},
+    "Canopus":     {"lon": 104.96,   "mag": -0.7,"nature": "Saturn/Jupiter", "meaning": "Travel, voyages, positions of authority"},
+    "Arcturus":    {"lon": 204.23,  "mag": -0.05,"nature": "Jupiter/Venus", "meaning": "Prosperity through travel, honors, self-determination"},
+    "Vega":        {"lon": 285.32,  "mag": 0.03,"nature": "Venus/Mercury", "meaning": "Artistic talent, charisma, idealism"},
+    "Capella":     {"lon": 81.86,   "mag": 0.08,"nature": "Mars/Mercury", "meaning": "Honor, wealth, public position, independence"},
+    "Rigel":       {"lon": 76.83,  "mag": 0.13,"nature": "Jupiter/Saturn", "meaning": "Benevolence, honor, lasting fame through inventive mind"},
+    "Procyon":     {"lon": 115.79,  "mag": 0.34,"nature": "Mercury/Mars", "meaning": "Quick rise followed by potential sudden fall"},
+    "Betelgeuse":  {"lon": 88.75,   "mag": 0.5, "nature": "Mars/Mercury", "meaning": "Military honor, ambition, but potential for rashness"},
+    "Altair":      {"lon": 301.78,  "mag": 0.77,"nature": "Mars/Jupiter", "meaning": "Boldness, ambition, courage, sudden fortune"},
+    "Aldebaran":   {"lon": 69.79,   "mag": 0.85,"nature": "Mars", "meaning": "Honor, integrity, public prominence, but potential for failure"},
+    "Antares":     {"lon": 249.76,  "mag": 1.1, "nature": "Mars/Jupiter", "meaning": "Obsessive focus, extremes, military honor or downfall"},
+    "Pollux":      {"lon": 113.22,  "mag": 1.1, "nature": "Mars", "meaning": "Shrewdness, courage, boxing/martial skill, but cunning"},
+    "Fomalhaut":   {"lon": 333.86,  "mag": 1.2, "nature": "Venus/Mercury", "meaning": "Spiritual gifts, fame, idealism, but vulnerability to deceit"},
+    "Deneb":       {"lon": 335.33,  "mag": 1.25,"nature": "Venus/Mercury", "meaning": "Intelligence, artistic talent, changeable fortune"},
+    "Algol":       {"lon": 56.17,   "mag": 2.1, "nature": "Saturn/Jupiter", "meaning": "Intense passion, confronting the shadow, potential for violence or transformation"},
+    "Achernar":    {"lon": 345.31,   "mag": 0.5, "nature": "Jupiter", "meaning": "Success in public office, religious authority"},
+    "Alcyone":     {"lon": 59.99,   "mag": 3.0, "nature": "Moon/Mars", "meaning": "Emotional depth, vision, but potential for blindness or obsession"},
+    "Alphecca":    {"lon": 222.30,  "mag": 2.2, "nature": "Venus/Mercury", "meaning": "Artistic talent, honor, fame, but shame if dishonorable"},
+    "Algorab":     {"lon": 193.45,  "mag": 3.1, "nature": "Saturn/Mars", "meaning": "Destruction, cunning, deceit, but also forensic intelligence"},
+    "Deneb Algedi":{"lon": 323.54,  "mag": 2.9, "nature": "Saturn/Jupiter", "meaning": "Legal authority, business acumen, but potential for hardship"},
+    "Alkaid":      {"lon": 176.93,  "mag": 1.9, "nature": "Mars/Moon", "meaning": "Mourning, loss, but also intellectual achievement through sorrow"},
 }
 
-def fixed_star_conjunctions(lons, max_orb=2.0):
-    """Check which planets conjunct fixed stars (within orb degrees)."""
+def fixed_star_conjunctions(lons, max_orb=2.0, jd=2451545.0):
+    """Check which planets conjunct fixed stars (within orb degrees) at the chart's date."""
+    precession = (jd - 2451545.0) / 365.25 * 50.29 / 3600
     results = []
     for star, data in FIXED_STARS.items():
-        star_lon = data["lon"]
+        star_lon = norm360(data["lon"] + precession)
         for planet, p_lon in lons.items():
             if planet in ("North Node","South Node","Chiron"):
                 continue
@@ -2234,16 +2294,12 @@ def varga_chart(jd, varga, lat=0, lng=0, time_known=True):
     D2=Hora (wealth), D3=Drekkana (siblings), D10=Dasamsa (career), D12=Dwadashamsa (parents)."""
     lons, _, backend = body_longitudes(jd)
     ayan = ayanamsha_lahiri(jd)
-    if time_known:
-        asc_lon, _ = ascendant_mc(jd, lat, lng, ayan)
-    else:
-        asc_lon = norm360(lons["Sun"] - ayan)
-
     varga_info = {
         "D2":  {"divisions": 2,  "name": "Hora", "meaning": "Wealth, resources, financial patterns"},
         "D3":  {"divisions": 3,  "name": "Drekkana", "meaning": "Siblings, courage, self-effort"},
         "D4":  {"divisions": 4,  "name": "Chaturthamsa", "meaning": "Property, fixed assets, fortune"},
         "D7":  {"divisions": 7,  "name": "Saptamsa", "meaning": "Children, progeny, creativity"},
+        "D9":  {"divisions": 9,  "name": "Navamsa", "meaning": "Marriage, dharma, inner strength"},
         "D10": {"divisions": 10, "name": "Dasamsa", "meaning": "Career, profession, public status"},
         "D12": {"divisions": 12, "name": "Dwadashamsa", "meaning": "Parents, ancestry, lineage"},
         "D16": {"divisions": 16, "name": "Shodasamsa", "meaning": "Vehicles, comforts, luxuries"},
@@ -2259,33 +2315,17 @@ def varga_chart(jd, varga, lat=0, lng=0, time_known=True):
         return {"error": f"Varga {v} not supported. Available: {list(varga_info.keys())}"}
     info = varga_info[v]
     d = info["divisions"]
-    pada_arc = 30.0 / d
-    elements = ["Fire", "Earth", "Air", "Water"]
-    element_starts = {"Fire": "Aries", "Earth": "Capricorn", "Air": "Libra", "Water": "Cancer"}
-    sign_idx_map = {s: i for i, s in enumerate(SIGNS)}
-
     varga_lons = {}
     names = ["Sun","Moon","Mercury","Venus","Mars","Jupiter","Saturn","North Node","South Node"]
     for nm in names:
-        sid_lon = norm360(lons[nm] - ayan)
-        sign_idx = int(sid_lon // 30)
-        deg_in_sign = sid_lon % 30
-        pada = int(deg_in_sign / pada_arc)
-        elem_idx = sign_idx % 4
-        elem = elements[elem_idx]
-        base_sign_idx = sign_idx_map[element_starts[elem]]
-        varga_sign_idx = (base_sign_idx + pada) % 12
-        varga_lon = varga_sign_idx * 30 + (deg_in_sign % pada_arc)
-        sign = SIGNS[varga_sign_idx]
-        varga_lons[nm] = {"longitude": round(varga_lon, 3), "sign": sign,
-                          "degree_in_sign": round(deg_in_sign % pada_arc, 2)}
+        sign_idx, deg = varga_position(lons[nm] - ayan, v)
+        varga_lons[nm] = {"longitude": round(sign_idx * 30 + deg, 3), "sign": SIGNS[sign_idx],
+                          "degree_in_sign": round(deg, 2)}
 
-    asc_pada = int((asc_lon % 30) / pada_arc)
-    asc_elem_idx = int(asc_lon // 30) % 4
-    asc_elem = elements[asc_elem_idx]
-    asc_base = sign_idx_map[element_starts[asc_elem]]
-    varga_asc_idx = (asc_base + asc_pada) % 12
-    varga_asc_sign = SIGNS[varga_asc_idx]
+    varga_asc_sign = None   # needs a known birth time
+    if time_known:
+        asc_lon, _ = ascendant_mc(jd, lat, lng, ayan)
+        varga_asc_sign = SIGNS[varga_position(asc_lon, v)[0]]
 
     return {"system": f"Varga {v} ({info['name']})",
             "note": info["meaning"],
@@ -2339,43 +2379,86 @@ def transit_to_natal_aspects(natal_jd, transit_jd):
 #  SECTION H18 — PLANETARY HOURS (standalone, not just horary)
 # ═════════════════════════════════════════════════════════════════════════════
 
-def planetary_hours(jd, lat, lng):
-    """Calculate the planetary hours for a given day and location.
-    Each day and night is divided into 12 hours, each ruled by a planet
-    following the Chaldean order: Saturn→Jupiter→Mars→Sun→Venus→Mercury→Moon."""
-    dt_utc = datetime(2000,1,1) + timedelta(days=jd - 2451544.5)
-    chaldean = ["Saturn","Jupiter","Mars","Sun","Venus","Mercury","Moon"]
-    weekday_ruler = chaldean[dt_utc.weekday()]
-    obliquity_rad = math.radians(23.4393 - 0.0130 * ((jd - 2451545.0) / 36525.0))
-    lat_rad = math.radians(lat)
-    sun_lon = tropical_longitudes(jd).get("Sun", 0)
-    sun_dec = math.asin(math.sin(obliquity_rad) * math.sin(math.radians(sun_lon)))
-    cos_ha_rise = -math.tan(lat_rad) * math.tan(sun_dec)
-    cos_ha_rise = max(-1, min(1, cos_ha_rise))
-    ha_rise = math.degrees(math.acos(cos_ha_rise))
-    day_length_hours = 2 * ha_rise / 15.0
-    night_length_hours = 24.0 - day_length_hours
-    day_hour_len = day_length_hours / 12.0
-    night_hour_len = night_length_hours / 12.0
-    sunrise_offset = 12.0 - ha_rise / 15.0
-    sunrise_h = int(sunrise_offset)
-    sunrise_m = int((sunrise_offset - sunrise_h) * 60)
-    hour_idx_start = dt_utc.weekday()
-    hours = []
+CHALDEAN_ORDER = ["Saturn","Jupiter","Mars","Sun","Venus","Mercury","Moon"]
+WEEKDAY_RULERS = ["Moon","Mars","Mercury","Jupiter","Venus","Saturn","Sun"]  # Monday first
+
+def _sun_rise_set(day, lng, lat, utc_offset):
+    """(sunrise, sunset) as JD UT for a local calendar date; None if the Sun stays
+    up or down all day. Upper limb with standard refraction (altitude -0.833°)."""
+    def ra_dec(t):
+        lon = body_longitudes(t)[0]["Sun"]; eps = obliquity(t - 2451543.5)
+        return _ra_from_lon(lon, eps), _asin(_sin(eps)*_sin(lon))
+    noon = julian_day(datetime(day.year, day.month, day.day, 12)) - utc_offset/24.0
+    for _ in range(3):
+        noon -= norm180(gmst_deg(noon) + lng - ra_dec(noon)[0]) / 360.98565
+    out = []
+    for side in (-1, 1):
+        t = noon
+        for _ in range(4):
+            ra, dec = ra_dec(t)
+            den = _cos(lat)*_cos(dec)
+            cos_h = (_sin(-0.833) - _sin(lat)*_sin(dec)) / den if abs(den) > 1e-9 else 2
+            if abs(cos_h) > 1:
+                return None
+            hour_angle = side * math.degrees(math.acos(cos_h))
+            t += norm180(hour_angle - (gmst_deg(t) + lng - ra)) / 360.98565
+        out.append(t)
+    return tuple(out)
+
+def planetary_hours(jd, lat, lng, utc_offset=None):
+    """Planetary hours for the local calendar date containing jd. Day and night are each
+    divided into 12 hours, ruled in Chaldean order (Saturn→Jupiter→Mars→Sun→Venus→
+    Mercury→Moon) starting at sunrise with the ruler of the weekday.
+    utc_offset is in hours; estimated from longitude when omitted."""
+    if utc_offset is None:
+        utc_offset = lng / 15.0
+    day = jd_to_datetime(jd + utc_offset/24.0)
+    weekday_ruler = WEEKDAY_RULERS[day.weekday()]
+    result = {"date_utc": jd_to_datetime(jd).strftime("%Y-%m-%d"),
+              "date_local": day.strftime("%Y-%m-%d"),
+              "weekday_ruler": weekday_ruler,
+              "hours": []}
+    today = _sun_rise_set(day, lng, lat, utc_offset)
+    tomorrow = _sun_rise_set(day + timedelta(days=1), lng, lat, utc_offset)
+    if today is None or tomorrow is None:
+        result["unavailable"] = ("The Sun does not both rise and set here on this date, "
+                                 "so planetary hours are undefined.")
+        return result
+    sunrise, sunset = today
+    day_len = sunset - sunrise; night_len = tomorrow[0] - sunset
+    start_idx = CHALDEAN_ORDER.index(weekday_ruler)
+    clock = lambda t: jd_to_datetime(t).strftime("%Y-%m-%d %H:%M")
+    span = lambda days: f"{int(days*24)}h {int(days*1440) % 60}m"
     for h in range(24):
         is_day = h < 12
-        ruler_idx = (hour_idx_start + h) % 7
-        hour_len = day_hour_len if is_day else night_hour_len
-        hours.append({"hour": h + 1, "ruler": chaldean[ruler_idx],
-                       "is_daytime": is_day,
-                       "approx_duration_min": round(hour_len * 60)})
-    return {"date_utc": dt_utc.strftime("%Y-%m-%d"),
-            "weekday_ruler": weekday_ruler,
-            "sunrise_approx_utc": f"{sunrise_h:02d}:{sunrise_m:02d}",
-            "day_length": f"{int(day_length_hours)}h {int((day_length_hours % 1) * 60)}m",
-            "night_length": f"{int(night_length_hours)}h {int((night_length_hours % 1) * 60)}m",
-            "hours": hours,
-            "note": "Planetary hours follow the Chaldean sequence. Day hours run sunrise-to-sunset, night hours sunset-to-sunrise. The hour ruler colors the energy of actions taken in that hour."}
+        base, length = (sunrise, day_len/12) if is_day else (sunset, night_len/12)
+        begin = base + (h % 12) * length
+        result["hours"].append({"hour": h + 1,
+                                "ruler": CHALDEAN_ORDER[(start_idx + h) % 7],
+                                "is_daytime": is_day,
+                                "start_utc": clock(begin), "end_utc": clock(begin + length),
+                                "approx_duration_min": round(length * 1440)})
+    result.update({
+        "sunrise_approx_utc": jd_to_datetime(sunrise).strftime("%H:%M"),
+        "sunset_approx_utc": jd_to_datetime(sunset).strftime("%H:%M"),
+        "sunrise_jd": round(sunrise, 5), "sunset_jd": round(sunset, 5),
+        "next_sunrise_jd": round(tomorrow[0], 5),
+        "day_length": span(day_len), "night_length": span(night_len),
+        "note": "Planetary hours follow the Chaldean sequence. Day hours run sunrise-to-sunset, night hours sunset-to-sunrise. The hour ruler colors the energy of actions taken in that hour."})
+    return result
+
+def planetary_hour_at(jd, lat, lng, utc_offset=None):
+    """(weekday ruler, hour ruler) for a moment. The planetary day starts at sunrise, so
+    before sunrise the previous day still rules. Hour ruler is None if undefined."""
+    day = planetary_hours(jd, lat, lng, utc_offset)
+    if day["hours"] and jd < day["sunrise_jd"]:
+        day = planetary_hours(jd - 1, lat, lng, utc_offset)
+    if not day["hours"]:
+        return day["weekday_ruler"], None
+    rise, sset, nxt = day["sunrise_jd"], day["sunset_jd"], day["next_sunrise_jd"]
+    h = (jd - rise)/(sset - rise)*12 if jd < sset else 12 + (jd - sset)/(nxt - sset)*12
+    return day["weekday_ruler"], day["hours"][max(0, min(23, int(h)))]["ruler"]
+
 # ═════════════════════════════════════════════════════════════════════════════
 
 def _ra_from_lon(lon_deg, eps_deg):
@@ -2500,7 +2583,7 @@ def _cities_on_line(target_lng, target_lat, tol_lng=10.0, tol_lat=8.0):
 #  SECTION J — HORARY (PRASNA) — chart of the moment a question is asked
 # ═════════════════════════════════════════════════════════════════════════════
 
-def horary(question_utc, lat, lng, question_text=""):
+def horary(question_utc, lat, lng, question_text="", utc_offset=None):
     """Cast a chart for the exact moment a question is asked. Classical horary
     rules (Prasna in Vedic): the Ascendant and its ruler = the querent; the
     Moon = the flow of events; the house ruling the matter = where to look;
@@ -2516,10 +2599,7 @@ def horary(question_utc, lat, lng, question_text=""):
     lons, speed, backend = body_longitudes(jd)
     ayan = ayanamsha_lahiri(jd)
     asc_lon, mc_lon = ascendant_mc(jd, lat, lng)   # tropical; treat as the moment
-    sun_sign_idx = int(lons["Sun"] // 30)
-    # Day / night chart (Sun above/below horizon) — used to choose which planets
-    # are stronger; this requires computing the Sun's altitude, simplified.
-    is_day_chart = (lons["Sun"] > asc_lon - 180) and (lons["Sun"] < asc_lon)
+    is_day_chart = is_day_birth(lons["Sun"], asc_lon)
     # Void-of-course Moon: if the Moon makes no major aspect before leaving
     # its current sign, classical horary says "nothing will come of the matter."
     moon_lon = lons["Moon"]
@@ -2550,15 +2630,7 @@ def horary(question_utc, lat, lng, question_text=""):
     # Ascendant ruler
     asc_sign = SIGNS[int(asc_lon // 30)]
     asc_ruler = SIGN_DATA[asc_sign]["ruler"]
-    # Hour ruler (the planet ruling the weekday + the day-quadrant hour)
-    weekday = question_utc.weekday()   # 0=Mon…6=Sun (Mon=Moon, Tue=Mars,…)
-    # Classical Chaldean order: Saturn(0), Jupiter(1), Mars(2), Sun(3), Venus(4), Mercury(5), Moon(6)
-    chaldean = ["Saturn","Jupiter","Mars","Sun","Venus","Mercury","Moon"]
-    weekday_ruler = chaldean[(weekday + 5) % 7]   # adjust to Chaldean: Mon=Moon
-    # Planetary hour of the day: divide daylight into 12 equal hours
-    sun_alt = math.sin(math.radians(lons["Sun"]))   # crude proxy
-    hour_ruler_idx = (weekday * 12 + question_utc.hour) % 7
-    hour_ruler = chaldean[hour_ruler_idx]
+    weekday_ruler, hour_ruler = planetary_hour_at(jd, lat, lng, utc_offset)
     # "Hour planet" classical interpretation: the planet ruling the hour
     # describes the *flavour* of the moment, useful in horary timing.
     return {
@@ -2662,7 +2734,7 @@ def event_chart(data):
     lat = data.get("lat", 0.0); lng = data.get("lng", 0.0)
     time_known = tinfo.get("time_known", True)
     birth_local = datetime(data["year"], data["month"], data["day"],
-                           int(data.get("hour", 12)), int(data.get("minute", 0)))
+                           *((int(data.get("hour", 12)), int(data.get("minute", 0))) if time_known else (12, 0)))
     systems = data.get("systems", ["western", "vedic", "bazi"])
     _, _, backend = body_longitudes(jd)
     out = {
@@ -2671,7 +2743,7 @@ def event_chart(data):
                   "kind": data.get("kind", "event"),
                   "moment_utc": utc.strftime("%Y-%m-%d %H:%M"),
                   "precision_note": ("arcsecond (Swiss Ephemeris)" if backend == "swisseph"
-                                     else "~1-2 arcmin (builtin) — exact to sign/house/nakshatra/dasha")},
+                                     else PRECISION_BUILTIN)},
         "subject": data.get("subject", "(unnamed event)"),
         "moment": {"local": birth_local.strftime("%Y-%m-%d %H:%M"),
                    "utc": utc.strftime("%Y-%m-%d %H:%M"),
@@ -2752,18 +2824,19 @@ def calculate_full_profile(data):
     jd=julian_day(birth_utc)
     lat=data.get("lat",0.0); lng=data.get("lng",0.0)
     time_known=tinfo.get("time_known",True)
+    # With an unknown time every system uses local noon, as to_utc() does.
     birth_local=datetime(data["year"],data["month"],data["day"],
-                         int(data.get("hour",12)),int(data.get("minute",0)))
+                         *((int(data.get("hour",12)),int(data.get("minute",0))) if time_known else (12,0)))
     systems=data.get("systems",["western","vedic","bazi"])
     _,_,backend=body_longitudes(jd)
 
     result={"_meta":{"engine_backend":backend,"swisseph_available":_HAS_SWE,
                      "birth_utc":birth_utc.strftime("%Y-%m-%d %H:%M"),"julian_day":round(jd,5),
-                     "computed_on":TODAY.strftime("%Y-%m-%d"),
+                     "computed_on":_now().strftime("%Y-%m-%d"),
                      "house_system":"whole-sign (Placidus requires swisseph)",
                      "node_type":"true" if _HAS_SWE else "mean",
                      "precision_note":("arcsecond (Swiss Ephemeris)" if backend=="swisseph"
-                                       else "~1-2 arcmin (builtin) — exact to sign/house/nakshatra/dasha")},
+                                       else PRECISION_BUILTIN)},
             "input":{k:data.get(k) for k in
                      ("name","year","month","day","hour","minute","lat","lng","tz","gender")},
             "time_info":tinfo,
@@ -2771,7 +2844,7 @@ def calculate_full_profile(data):
                 "big_three": {
                     "sun": sign_of(body_longitudes(jd)[0]["Sun"])[0],
                     "moon": sign_of(body_longitudes(jd)[0]["Moon"])[0],
-                    "ascendant": sign_of(ascendant_mc(jd, lat, lng)[0])[0]
+                    "ascendant": sign_of(ascendant_mc(jd, lat, lng)[0])[0] if time_known else None
                 }
             },
             "mode":mode}
@@ -2779,7 +2852,7 @@ def calculate_full_profile(data):
     if mode=="transit":
         result["natal_brief"]=western_chart(jd,lat,lng,time_known)["big_three"]
         tdate=data.get("transit_date")
-        tdt=datetime.strptime(tdate,"%Y-%m-%d") if tdate else TODAY
+        tdt=datetime.strptime(tdate,"%Y-%m-%d") if tdate else _now()
         result["transits"]=transits(jd,lat,lng,tdt)
         result["life_phase"]=life_phase(birth_local)
         return result
@@ -2804,17 +2877,16 @@ def calculate_full_profile(data):
 
     if mode=="horary":
         qtext = data.get("question","")
-        qdt = datetime.strptime(data["question_time"], "%Y-%m-%d %H:%M") if data.get("question_time") else datetime.utcnow()
-        # Convert to UTC using provided tz if any
-        if data.get("tz") and _HAS_TZDB:
-            try:
-                local = qdt.replace(tzinfo=ZoneInfo(data["tz"]))
-                qdt_utc = local.astimezone(timezone.utc).replace(tzinfo=None)
-            except Exception:
-                qdt_utc = qdt
+        if data.get("question_time"):   # local clock time where the question is asked
+            q = datetime.strptime(data["question_time"], "%Y-%m-%d %H:%M")
+            qdt_utc, qinfo = to_utc({"tz": data.get("tz"), "utc_offset": data.get("utc_offset"),
+                                     "lng": lng, "year": q.year, "month": q.month, "day": q.day,
+                                     "hour": q.hour, "minute": q.minute})
+            q_offset = qinfo["utc_offset_applied"]
         else:
-            qdt_utc = qdt
-        result["horary"]=horary(qdt_utc, lat, lng, qtext)
+            qdt_utc = _now()
+            q_offset = _utc_offset_at(qdt_utc, data, lng)
+        result["horary"]=horary(qdt_utc, lat, lng, qtext, q_offset)
         return result
 
     if mode=="event":
@@ -2823,7 +2895,7 @@ def calculate_full_profile(data):
 
     if mode=="solar_return":
         target_year=data.get("target_year", birth_local.year + 1)
-        result["solar_return"]=solar_return(jd, target_year, lat, lng)
+        result["solar_return"]=solar_return(jd, target_year, lat, lng, birth_local.year)
         result["natal_sun_sign"]=sign_of(body_longitudes(jd)[0]["Sun"])[0]
         return result
 
@@ -2889,12 +2961,12 @@ def calculate_full_profile(data):
         return result
 
     if mode=="planetary_hours":
-        result["planetary_hours"]=planetary_hours(jd, lat, lng)
+        result["planetary_hours"]=planetary_hours(jd, lat, lng, tinfo.get("utc_offset_applied"))
         return result
 
     if mode=="transit_natal_aspects":
         tdate=data.get("transit_date")
-        tdt=datetime.strptime(tdate,"%Y-%m-%d") if tdate else TODAY
+        tdt=datetime.strptime(tdate,"%Y-%m-%d") if tdate else _now()
         tjd=julian_day(tdt)
         result["transit_natal_aspects"]=transit_to_natal_aspects(jd, tjd)
         return result
@@ -2917,7 +2989,7 @@ def calculate_full_profile(data):
             lons, _, _ = body_longitudes(jd)
             asc_lon, _ = ascendant_mc(jd, lat, lng)
             sun_lon = lons["Sun"]
-            is_day = 90 <= norm360(asc_lon - sun_lon) <= 270
+            is_day = is_day_birth(sun_lon, asc_lon)
             result["special_points"]={
                 "part_of_fortune": part_of_fortune(sun_lon, lons["Moon"], asc_lon, is_day),
                 "vertex": vertex(jd, lat, lng),
@@ -2926,7 +2998,7 @@ def calculate_full_profile(data):
             }
             result["arabic_parts"]=compute_arabic_parts(lons, asc_lon, is_day)
             result["aspect_patterns"]=detect_aspect_patterns(lons)
-            result["fixed_star_conjunctions"]=fixed_star_conjunctions(lons)
+            result["fixed_star_conjunctions"]=fixed_star_conjunctions(lons, jd=jd)
             result["equal_houses"]=equal_houses(asc_lon)
         except Exception:
             pass
