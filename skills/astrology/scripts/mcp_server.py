@@ -6,7 +6,7 @@ clients like Claude Desktop, Cursor, Zed, Devin, and Antigravity, as well
 as cloud MCP hosts (Smithery, Cloudflare, Render) over HTTP+SSE.
 
 Requires the `mcp` SDK:
-  pip install mcp
+  pip install 'mcp>=1.28,<2'
 
 Transport selection via env var ASTRO_MCP_TRANSPORT:
   - stdio (default): local Claude Desktop / Cursor
@@ -25,7 +25,7 @@ from typing import Any, Sequence
 try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
-    print("ERROR: The 'mcp' package is required. Install it with: pip install mcp", file=sys.stderr)
+    print("ERROR: The 'mcp' package (1.x) is required. Install it with: pip install 'mcp>=1.28,<2'", file=sys.stderr)
     sys.exit(1)
 
 # Make this script's directory importable for `import astro_engine` so the
