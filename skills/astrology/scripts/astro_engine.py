@@ -1734,6 +1734,8 @@ _VARGA_RULES = {
 _TRIMSAMSA = (((5, 0), (10, 10), (18, 8), (25, 2), (30, 6)),
               ((5, 1), (12, 5), (20, 11), (25, 9), (30, 7)))
 
+VARGAS = sorted([*_VARGA_RULES, "D2", "D30"], key=lambda v: int(v[1:]))
+
 def varga_position(sid_lon, varga):
     """(sign index, degree 0-30 within it) of a sidereal longitude in a divisional chart."""
     lon = norm360(sid_lon)

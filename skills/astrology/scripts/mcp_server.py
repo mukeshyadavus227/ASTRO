@@ -57,12 +57,12 @@ def get_astrology_chart(
     year: int,
     month: int,
     day: int,
-    hour: int = 12,
+    hour: int | None = None,
     minute: int = 0,
     lat: float = 0.0,
     lng: float = 0.0,
     tz: str = "UTC",
-    time_known: bool = False,
+    time_known: bool | None = None,
     systems: list[str] = None,
     gender: str = None,
     mode: str = "natal",
@@ -71,7 +71,12 @@ def get_astrology_chart(
     """
     Calculate an astrological chart (Western, Vedic, BaZi) based on birth data.
     All inputs feed directly into the deterministic ephemeris engine.
+    Omit `hour` if the birth time is unknown; time_known then defaults to false.
     """
+    if time_known is None:
+        time_known = hour is not None
+    if hour is None:
+        hour = 12
     if systems is None:
         systems = ["western", "vedic", "bazi"]
         

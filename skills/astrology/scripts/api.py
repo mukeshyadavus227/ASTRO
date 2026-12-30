@@ -16,7 +16,7 @@ import logging
 import secrets
 from collections import defaultdict, deque
 from threading import Lock
-from typing import Optional, List
+from typing import Literal, Optional, List
 
 from fastapi import (
     FastAPI, Depends, HTTPException, Security, Response, Request,
@@ -25,7 +25,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 import sys
 import os
 
@@ -152,7 +152,7 @@ async def add_request_context(request: Request, call_next):
         log.exception("Unhandled error in %s %s", request.method, request.url.path)
         return JSONResponse(
             status_code=500,
-            content={"error": "internal_server_error", "detail": str(exc), "request_id": request_id},
+            content={"error": "internal_server_error", "detail": "Unexpected error", "request_id": request_id},
             headers={"X-Request-Id": request_id},
         )
     duration_ms = int((time.time() - started) * 1000)
@@ -181,61 +181,89 @@ async def get_api_key(api_key_header: str = Security(api_key_header)):
 
 
 # ── Models ──────────────────────────────────────────────────────────────────
-class BirthData(BaseModel):
-    year: int
-    month: int
-    day: int
-    hour: int = 12
-    minute: int = 0
-    lat: float = 0.0
-    lng: float = 0.0
+class CalendarDate(BaseModel):
+    year: int = Field(..., ge=1, le=9999)
+    month: int = Field(..., ge=1, le=12)
+    day: int = Field(..., ge=1, le=31)
+
+
+class Moment(CalendarDate):
+    hour: int = Field(12, ge=0, le=23)
+    minute: int = Field(0, ge=0, le=59)
+    lat: float = Field(0.0, ge=-90, le=90)
+    lng: float = Field(0.0, ge=-180, le=180)
     tz: str = "UTC"
-    time_known: bool = False
-    systems: List[str] = None
+
+
+class BirthMoment(Moment):
+    time_known: Optional[bool] = Field(
+        None, description="Whether the birth time is known. Defaults to true if `hour` is given, else false.")
+
+    @model_validator(mode="after")
+    def _time_known_follows_hour(self):
+        if self.time_known is None:
+            self.time_known = "hour" in self.model_fields_set
+        return self
+
+
+class PartnerData(BirthMoment):
+    pass
+
+
+Mode = Literal[
+    "natal", "transit", "synastry", "compatibility", "composite", "astrocartography",
+    "horary", "event", "solar_return", "lunar_return", "planetary_return", "navamsa",
+    "varga", "panchang", "moon_phase", "numerology", "progressions", "planetary_hours",
+    "transit_natal_aspects",
+]
+
+
+class BirthData(BirthMoment):
+    systems: Optional[List[Literal["western", "vedic", "bazi"]]] = None
     gender: Optional[str] = None
-    mode: str = "natal"
+    mode: Mode = "natal"
     transit_date: Optional[str] = None
-    target_year: Optional[int] = None
-    target_month: Optional[int] = None
-    target_age: Optional[int] = None
+    target_year: Optional[int] = Field(None, ge=1, le=9999)
+    target_month: Optional[int] = Field(None, ge=1, le=12)
+    target_age: Optional[int] = Field(None, ge=0, le=150)
     planet: Optional[str] = None
     varga: Optional[str] = None
     full_name: Optional[str] = None
     include_numerology: bool = False
+    partner: Optional[PartnerData] = Field(None, description="For synastry, compatibility and composite")
+    question: Optional[str] = Field(None, description="For horary")
+    question_time: Optional[str] = Field(
+        None, description="For horary: local time in `tz`, 'YYYY-MM-DD HH:MM'. Defaults to now.")
+    subject: Optional[str] = Field(None, description="For event: what the chart is for")
 
+    @field_validator("planet")
+    @classmethod
+    def _known_planet(cls, v):
+        if v is not None:
+            v = v.strip().title()
+            if v not in astro_engine.PLANET_ORDER:
+                raise ValueError(f"planet must be one of {astro_engine.PLANET_ORDER}")
+        return v
 
-class PartnerData(BaseModel):
-    year: int
-    month: int
-    day: int
-    hour: int = 12
-    minute: int = 0
-    lat: float = 0.0
-    lng: float = 0.0
-    tz: str = "UTC"
-    time_known: bool = True
+    @field_validator("varga")
+    @classmethod
+    def _known_varga(cls, v):
+        if v is not None:
+            v = v.strip().upper()
+            if v not in astro_engine.VARGAS:
+                raise ValueError(f"varga must be one of {astro_engine.VARGAS}")
+        return v
 
 
 class PartnerRequest(BirthData):
-    partner: PartnerData = None
+    partner: PartnerData
 
 
-class ProfileRequest(BaseModel):
+class ProfileRequest(Moment):
     name: str
-    year: int
-    month: int
-    day: int
-    hour: int = 12
-    minute: int = 0
-    lat: float = 0.0
-    lng: float = 0.0
-    tz: str = "UTC"
 
 
-class NumerologyRequest(BaseModel):
-    year: int
-    month: int
-    day: int
+class NumerologyRequest(CalendarDate):
     full_name: str = ""
 
 
@@ -290,9 +318,11 @@ def _run(data: dict):
         return astro_engine.calculate_full_profile(data)
     except KeyError as e:
         raise HTTPException(status_code=400, detail=f"Missing required field: {e}")
-    except Exception as e:
+    except (ValueError, OverflowError) as e:   # impossible date, unknown timezone, …
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
         log.exception("Engine error in mode=%s", data.get("mode"))
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Internal engine error")
 
 
 # ── Routes ──────────────────────────────────────────────────────────────────

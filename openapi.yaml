@@ -64,24 +64,29 @@ components:
       type: object
       required: [year, month, day]
       properties:
-        year: { type: integer, example: 1990 }
-        month: { type: integer, example: 6 }
-        day: { type: integer, example: 15 }
-        hour: { type: integer, default: 12, example: 14 }
-        minute: { type: integer, default: 0, example: 30 }
-        lat: { type: number, default: 0.0, example: 40.7128 }
-        lng: { type: number, default: 0.0, example: -74.006 }
-        tz: { type: string, default: "UTC", example: "America/New_York" }
-        time_known: { type: boolean, default: false }
+        year: { type: integer, minimum: 1, maximum: 9999, example: 1990 }
+        month: { type: integer, minimum: 1, maximum: 12, example: 6 }
+        day: { type: integer, minimum: 1, maximum: 31, example: 15 }
+        hour: { type: integer, minimum: 0, maximum: 23, default: 12, example: 14, description: "Local time. Omit if unknown." }
+        minute: { type: integer, minimum: 0, maximum: 59, default: 0, example: 30 }
+        lat: { type: number, minimum: -90, maximum: 90, default: 0.0, example: 40.7128 }
+        lng: { type: number, minimum: -180, maximum: 180, default: 0.0, example: -74.006 }
+        tz: { type: string, default: "UTC", example: "America/New_York", description: "IANA name. Unknown names are rejected." }
+        time_known: { type: boolean, description: "Defaults to true if hour is given, else false." }
         systems: { type: array, items: { type: string, enum: [western, vedic, bazi] }, default: [western, vedic, bazi] }
         gender: { type: string, enum: [female, male] }
         target_year: { type: integer, example: 2026 }
         target_month: { type: integer, example: 6 }
         target_age: { type: integer, example: 35 }
         planet: { type: string, example: "Jupiter", description: "For planetary_return mode" }
-        varga: { type: string, example: "D10", description: "Vedic divisional chart code (D2-D60)" }
+        varga: { type: string, example: "D10", enum: [D2, D3, D4, D7, D9, D10, D12, D16, D20, D24, D30, D40, D45, D60], description: "Vedic divisional chart code" }
         full_name: { type: string, example: "John Doe", description: "For numerology name calculations" }
         transit_date: { type: string, format: date, example: "2026-06-01" }
+        include_numerology: { type: boolean, default: false }
+        partner: { $ref: '#/components/schemas/PartnerData' }
+        question: { type: string, description: "For horary" }
+        question_time: { type: string, example: "2026-06-01 14:30", description: "For horary: local time in tz, YYYY-MM-DD HH:MM. Defaults to now." }
+        subject: { type: string, description: "For event: what the chart is for" }
 
     PartnerData:
       type: object
@@ -95,15 +100,13 @@ components:
         lat: { type: number, default: 0.0 }
         lng: { type: number, default: 0.0 }
         tz: { type: string, default: "UTC" }
-        time_known: { type: boolean, default: true }
+        time_known: { type: boolean, description: "Defaults to true if hour is given, else false." }
 
     PartnerRequest:
       allOf:
         - $ref: '#/components/schemas/BirthData'
         - type: object
-          properties:
-            partner:
-              $ref: '#/components/schemas/PartnerData'
+          required: [partner]
 
     NumerologyRequest:
       type: object
